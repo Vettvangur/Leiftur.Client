@@ -19,4 +19,11 @@ public static class LeifturClientServiceCollectionExtensions
         services.Configure(configure);
         return services.AddHttpClient<ILeifturClient, LeifturClient>();
     }
+
+    /// <summary>
+    /// Registers <see cref="ShopEventSender"/>, for a shop without webhooks of its own (such as an Ekom site)
+    /// that posts its orders to a Leiftur shop connection. It needs no API key.
+    /// </summary>
+    public static IHttpClientBuilder AddLeifturShopEvents(this IServiceCollection services) =>
+        services.AddHttpClient<ShopEventSender>();
 }

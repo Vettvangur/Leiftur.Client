@@ -3,9 +3,9 @@
   <PropertyGroup>
     <TargetFramework>net8.0</TargetFramework>
     <PackageId>Leiftur.Client</PackageId>
-    <Version>0.1.0</Version>
+    <Version>0.2.0</Version>
     <Authors>Vettvangur</Authors>
-    <Description>.NET client for the Leiftur SMS API: send, schedule and track SMS messages.</Description>
+    <Description>.NET client for the Leiftur SMS API: send, schedule and track SMS messages, import contacts, and connect a webshop.</Description>
     <PackageTags>sms;leiftur;iceland</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>

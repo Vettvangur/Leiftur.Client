@@ -89,6 +89,12 @@ public sealed record SendSmsRequest
     /// webhook events. Keys up to 40 characters, values up to 200.
     /// </summary>
     public IReadOnlyDictionary<string, string>? Metadata { get; init; }
+
+    /// <summary>
+    /// True to replace every web address in the text with a short link per recipient that counts the click
+    /// and sends the person on. Needed for a batch's "after a click" revenue figures.
+    /// </summary>
+    public bool? TrackLinks { get; init; }
 }
 
 /// <summary>One recipient and the values for the placeholders in the text.</summary>
@@ -125,7 +131,41 @@ public sealed record SendSmsResponse
 
     /// <summary>Recipients that were left out because they are on your suppression list. Not sent, not billed.</summary>
     public IReadOnlyList<string> Suppressed { get; init; } = [];
+
+    /// <summary>Contacts on the list that were left out because they have unsubscribed from it.</summary>
+    public int Unsubscribed { get; init; }
+
+    /// <summary>
+    /// True when this is a marketing send that would have gone out during quiet hours (21:00 to 09:00) and
+    /// was put off until they end. <see cref="ScheduledAt"/> then says when it goes out.
+    /// </summary>
+    public bool HeldForQuietHours { get; init; }
+
+    /// <summary>
+    /// When the last message is expected to have gone out, at the earliest. Other sends going out at the
+    /// same time make it later. Null on a replayed answer.
+    /// </summary>
+    public DateTimeOffset? EstimatedFinishAt { get; init; }
 }
+
+/// <summary>What a send would be, without sending it.</summary>
+/// <param name="Unsubscribed">Contacts on the list that would be left out because they have unsubscribed.</param>
+/// <param name="Suppressed">Recipients that would be left out because they are on the suppression list.</param>
+/// <param name="SampleBody">The text the first recipient would get. Links in it are examples and lead nowhere.</param>
+/// <param name="ScheduledAt">When the send would go out, if not at once.</param>
+/// <param name="HeldForQuietHours">True when the send would be put off until quiet hours end, which is then the time in ScheduledAt.</param>
+/// <param name="EstimatedFinishAt">When the last message would be expected to have gone out, at the earliest. A personal text to a large list takes hours.</param>
+public sealed record SendPreview(
+    int TotalMessages,
+    int TotalSegments,
+    decimal EstimatedPrice,
+    string Currency,
+    int Unsubscribed,
+    int Suppressed,
+    string SampleBody,
+    DateTimeOffset? ScheduledAt = null,
+    bool HeldForQuietHours = false,
+    DateTimeOffset? EstimatedFinishAt = null);
 
 public sealed record AcceptedMessage(Guid Id, string To, string CountryCode, int Segments, MessageStatus Status);
 
@@ -167,6 +207,43 @@ public sealed record BatchDto
     public required int TotalMessages { get; init; }
     /// <summary>Number of messages per status.</summary>
     public required IReadOnlyDictionary<MessageStatus, int> Counts { get; init; }
+    /// <summary>The contact list the batch was sent to, if it was sent to one.</summary>
+    public Guid? ContactListId { get; init; }
+    public Guid? TemplateId { get; init; }
+    public int TotalSegments { get; init; }
+    public decimal EstimatedPrice { get; init; }
+    public string? Currency { get; init; }
+    /// <summary>Recipients who opened at least one tracked link.</summary>
+    public int Clicked { get; init; }
+    /// <summary>Recipients who unsubscribed through the link in this batch.</summary>
+    public int Unsubscribed { get; init; }
+    /// <summary>Orders from connected webshops that are credited to this batch. See <see cref="Revenue"/>.</summary>
+    public int Orders { get; init; }
+    /// <summary>What those orders came to, one entry per currency. Empty when no order followed the batch.</summary>
+    public IReadOnlyList<BatchRevenue> Revenue { get; init; } = [];
+}
+
+/// <summary>
+/// The orders credited to a batch, in one currency. An order is credited to the last marketing text its
+/// buyer was sent before ordering, when that was within five days.
+/// </summary>
+/// <param name="OrdersAfterClick">Of those, the orders whose buyer had opened a tracked link in the text first.</param>
+public sealed record BatchRevenue(string Currency, int Orders, decimal Amount, int OrdersAfterClick, decimal AmountAfterClick);
+
+/// <summary>How one tracked link in a batch has done.</summary>
+/// <param name="Sent">Messages the link went out in.</param>
+/// <param name="Clicked">Recipients who opened it at least once.</param>
+/// <param name="Clicks">Times it was opened in all.</param>
+public sealed record LinkStats(string Url, int Sent, int Clicked, int Clicks);
+
+/// <summary>Which batches to list.</summary>
+public sealed record BatchQuery
+{
+    /// <summary>Only sends to this contact list.</summary>
+    public Guid? ContactListId { get; init; }
+    public string? Reference { get; init; }
+    public int Page { get; init; } = 1;
+    public int PageSize { get; init; } = 50;
 }
 
 public sealed record CancelBatchResponse(Guid BatchId, int Cancelled);
