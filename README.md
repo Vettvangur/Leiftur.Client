@@ -614,6 +614,20 @@ await leiftur.CreateWebhookAsync("https://shop.example.is/leiftur-events",
 
 The address must be a public `https://` address. An account can have up to 5 webhooks.
 
+| `WebhookEventTypes` | When | The event has |
+|---|---|---|
+| `MessageDelivered` | The message arrived on the handset | `Message` |
+| `MessageFailed` | The message permanently failed | `Message` |
+| `MessageSent` | The message was handed to the carrier | `Message` |
+| `MessageClicked` | The recipient opened a tracked link, for the first time for that link | `Message`, `Url` |
+| `ContactUnsubscribed` | A person used an unsubscribe link, or a webshop said they withdrew | `Number`, `ListId` (null when the number went on the suppression list) |
+| `ContactSubscribed` | A person joined a list through a sign-up form or a webshop | `Number`, `ListId` |
+| `BatchCompleted` | Every message of a send has left the queue. Once per send | `Batch` |
+| `ShopFailing` | A webshop's event was refused, for a wrong signature or an unreadable body | `Shop`, `Error` |
+| `AutomationFailed` | A text a webshop automation should have sent could not be sent | `Shop`, `Automation`, `Number`, `Error` |
+
+Only the first two are sent unless you ask for the others.
+
 ### Receive
 
 Each request carries one or more events (up to 100) and a `Leiftur-Signature` header. Check the signature
@@ -658,6 +672,41 @@ Three rules for the receiving side:
 
 `TryRead` also refuses requests older than five minutes, so a captured request cannot be replayed later. If
 you only want the check, or the parsing, use `LeifturWebhook.VerifySignature` and `LeifturWebhook.Parse`.
+
+### Know when a send has finished
+
+A large send takes time, and a marketing send pauses overnight. Ask for `BatchCompleted` and you are told once,
+when nothing in the send is left to go out:
+
+```csharp
+case WebhookEventTypes.BatchCompleted:
+    var batch = e.Batch!;
+    var failed = batch.Counts.GetValueOrDefault(MessageStatus.Failed);
+    Console.WriteLine($"Send {batch.Reference} is done: {batch.TotalMessages - failed} went out, {failed} failed");
+    break;
+```
+
+Finished does not mean delivered. `Sent` in `Counts` is messages with no delivery receipt yet; receipts keep
+arriving for up to three days, and `MessageDelivered` and `MessageFailed` report them. A cancelled send is
+finished too, with its messages under `Cancelled`. Verification codes are not announced.
+
+### Hear about trouble with a webshop
+
+Two events turn a silent failure into something you are told:
+
+```csharp
+case WebhookEventTypes.ShopFailing:
+    Console.WriteLine($"{e.Shop!.Name} is being refused: {e.Error}");
+    break;
+case WebhookEventTypes.AutomationFailed:
+    Console.WriteLine($"\"{e.Automation!.Name}\" on {e.Shop!.Name} could not send to {e.Number}: {e.Error}");
+    break;
+```
+
+Each is sent when the trouble starts, not every time it happens. A shop that keeps sending with a wrong secret
+produces one `ShopFailing`; the next comes only after an event has been accepted again. An automation that
+fails for every new buyer produces one `AutomationFailed`; the next comes only after it has sent a text again
+or been changed.
 
 ### Test and troubleshoot
 
