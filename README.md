@@ -12,6 +12,9 @@ Works in .NET 8 and later. You need a Leiftur account and an API key.
 - [Send to many recipients](#send-to-many-recipients)
 - [Personal messages and templates](#personal-messages-and-templates)
 - [Contact lists](#contact-lists)
+- [Check a send before it goes out](#check-a-send-before-it-goes-out)
+- [Quiet hours](#quiet-hours)
+- [Webshops](#webshops)
 - [Verification codes](#verification-codes)
 - [Schedule and cancel](#schedule-and-cancel)
 - [Tag messages for billing](#tag-messages-for-billing)
@@ -227,7 +230,9 @@ Console.WriteLine($"{result.TotalMessages} sent, {result.Suppressed.Count} skipp
 ```
 
 Each contact's stored values fill the placeholders. People on your suppression list are skipped, as with any
-send. A list with more than 10,000 contacts cannot be sent to in one request.
+send, and so are people who have unsubscribed from the list (`result.Unsubscribed` says how many). One send
+reaches a list of up to 100,000 people; the answer then lists only the first 10,000 messages in `Messages`,
+and `ListMessagesAsync` with the batch id reads the rest.
 
 ```csharp
 PagedResult<ContactDto> page = await leiftur.ListContactsAsync(list.Id, page: 1, pageSize: 100);
@@ -238,6 +243,152 @@ bool gone = await leiftur.DeleteContactListAsync(list.Id);                      
 
 Taking someone off a contact list is not an opt-out: it only affects that list. To make sure a person is never
 contacted, add them to the [suppression list](#people-who-must-not-be-contacted-the-suppression-list).
+
+### Consent
+
+Say where the people on a list agreed to get messages, and it is stored with each contact as your proof:
+
+```csharp
+await leiftur.AddContactsAsync(list.Id,
+    [new ContactInput("7801512", ("name", "Anna")) { ConsentAt = DateTimeOffset.Parse("2026-11-29T12:00:00Z") }],
+    new AddContactsOptions { ConsentSource = "checkout", ConsentText = "Ég samþykki að fá tilboð frá Acme í SMS." });
+
+PagedResult<ContactDto> gone = await leiftur.ListContactsAsync(list.Id, unsubscribed: true);
+```
+
+Someone who unsubscribed stays on the list, marked, and is passed over by every send. Adding their number
+again does not bring them back unless you set `Resubscribe`, which is only for when they have asked again.
+
+### Import a file
+
+A CSV file saved from a spreadsheet can be put on a list in one call. One column is the phone number; every
+other column becomes a placeholder value. Check it first:
+
+```csharp
+await using var file = File.OpenRead("contacts.csv");
+ImportContactsResponse check = await leiftur.ImportContactsAsync(list.Id, file, new ImportContactsOptions { DryRun = true });
+
+Console.WriteLine($"{check.Added} new, {check.Updated} updated, {check.InvalidCount} left out");
+foreach (var problem in check.Invalid) Console.WriteLine($"Line {problem.Line}: {problem.Reason}");
+```
+
+With `DryRun` nothing is stored. Call it again without it to import. `Fields` lists the placeholder names the
+columns got, such as `first_name` for a column headed "First name". Comma, semicolon and tab separated files
+are understood, with Icelandic or English headings, up to 100,000 contacts and 20 MB. An Excel file has to be
+saved as CSV first.
+
+## Check a send before it goes out
+
+`PreviewSendAsync` takes the same request as a send, checks and prices it, and stores and sends nothing:
+
+```csharp
+SendPreview preview = await leiftur.PreviewSendAsync(new SendSmsRequest
+{
+    From = "Acme",
+    ContactListId = list.Id,
+    Body = "Hæ {{name|vinur}}. Afskrá: {{unsubscribe}}",
+});
+
+Console.WriteLine($"{preview.TotalMessages} messages, {preview.EstimatedPrice} {preview.Currency}");
+Console.WriteLine($"First recipient gets: {preview.SampleBody}");
+Console.WriteLine($"Last message out around {preview.EstimatedFinishAt:HH:mm}");
+```
+
+`EstimatedFinishAt` is when the last message is expected to have gone out, at the earliest. A text that is
+different for each person takes one request per person, so 10,000 of them take about half an hour and 100,000
+several hours. The answer to `SendAsync` carries the same field.
+
+## Quiet hours
+
+Marketing texts are not sent between 21:00 and 09:00, Icelandic time. That means a send to a contact list and
+any text with an `{{unsubscribe}}` link. One asked for at night is accepted and goes out at 09:00:
+
+```csharp
+var result = await leiftur.SendAsync(new SendSmsRequest { From = "Acme", ContactListId = list.Id, Body = "Tilboð!" });
+if (result.HeldForQuietHours) Console.WriteLine($"Goes out at {result.ScheduledAt:HH:mm}");
+```
+
+An order update to a number you write out, and a verification code, go out at any hour. `GetAccountAsync`
+shows the hours that apply to your account in `QuietHours`, or `null` if none do.
+
+## Webshops
+
+Connect a webshop and it sends its orders and customers to Leiftur. Buyers who agreed to SMS at checkout are
+added to a contact list, and every order is recorded, so each send can show the revenue that followed it.
+These calls need a key with the `account:manage` permission.
+
+```csharp
+ShopConnectionDto shop = await leiftur.CreateShopConnectionAsync(new CreateShopConnectionRequest
+{
+    Platform = ShopPlatform.WooCommerce,
+    Name = "acme.is",
+    ListId = list.Id,
+    ConsentText = "Ég samþykki að fá tilboð frá Acme í SMS.",
+    ConsentMetaKey = "sms_optin",
+});
+
+Console.WriteLine($"Send the shop's webhooks to {shop.Url}, signed with {shop.Secret}");
+```
+
+`Secret` is in this answer only. Store it. For Shopify, give the secret the shop already signs its webhooks
+with as `Secret`; for WooCommerce, enter the one you get back as the webhook's secret.
+
+### A shop without webhooks, such as Ekom
+
+Connect it with `ShopPlatform.Custom` and post the events yourself with `ShopEventSender`. It uses the
+connection's address and secret, not an API key:
+
+```csharp
+builder.Services.AddLeifturShopEvents();
+
+// When a checkout completes:
+await shopEvents.SendAsync(new Uri(shopUrl), shopSecret, new ShopEvent
+{
+    Phone = customer.Phone,
+    FirstName = customer.FirstName,
+    SmsConsent = customer.AgreedToSms ? true : null,   // null says nothing either way; false marks the person as unsubscribed
+    Order = new ShopEventOrder(order.Id, order.Total, "ISK", order.CompletedAt, order.Number),
+});
+```
+
+Sending the same order again replaces it, so a retry doubles nothing.
+
+### Texts the shop sets off by itself
+
+```csharp
+await leiftur.CreateShopAutomationAsync(shop.Id, new SaveShopAutomationRequest
+{
+    Name = "Welcome",
+    Trigger = ShopTrigger.Subscribed,
+    From = "Acme",
+    Body = "Velkomin í klúbbinn, {{first_name|vinur}}! Afskrá: {{unsubscribe}}",
+});
+```
+
+| `Trigger` | Sends when | How often |
+|---|---|---|
+| `Subscribed` | The shop adds the person to its list for the first time | Once per person |
+| `OrderPlaced` | The shop reports a new order from someone on its list | Once per order |
+| `SpentOver` | The person's orders reach `Threshold` in total | Once per person |
+
+They go only to people on the shop's list who have not unsubscribed, and they follow quiet hours.
+
+### What a send earned
+
+```csharp
+PagedResult<BatchDto> sends = await leiftur.ListBatchesAsync(new BatchQuery { ContactListId = list.Id });
+foreach (var send in sends.Items)
+{
+    foreach (var revenue in send.Revenue)
+        Console.WriteLine($"{send.CreatedAt:d}: {revenue.Orders} orders, {revenue.Amount} {revenue.Currency} ({revenue.AmountAfterClick} after a click)");
+}
+
+PagedResult<ShopOrderDto> orders = await leiftur.ListBatchOrdersAsync(sends.Items[0].Id);
+```
+
+An order is credited to the last marketing text its buyer was sent in the five days before. `AmountAfterClick`
+is the part where the buyer had opened a link in the text first; set `TrackLinks = true` on the send to have
+links counted. Amounts in different currencies are kept apart.
 
 ## Verification codes
 
@@ -676,7 +827,12 @@ Create one `LeifturClient` and reuse it; do not create one per message.
 | `SendAsync(from, to, body, reference?, scheduledAt?)` | `SendSmsResponse` | One recipient |
 | `SendAsync(SendSmsRequest, idempotencyKey?)` | `SendSmsResponse` | Any number of recipients, all options |
 | `GetMessageAsync(id)` | `MessageDto?` | One message, or `null` if not found |
-| `GetBatchAsync(id)` | `BatchDto?` | One send request with status counts, or `null` |
+| `PreviewSendAsync(SendSmsRequest)` | `SendPreview` | Price and check a send without sending it |
+| `GetBatchAsync(id)` | `BatchDto?` | One send request with status counts, clicks, orders and revenue, or `null` |
+| `ListBatchesAsync(BatchQuery?)` | `PagedResult<BatchDto>` | Your sends, newest first |
+| `ListBatchLinksAsync(id)` | `IReadOnlyList<LinkStats>` | Clicks on each tracked link in a send |
+| `ListBatchOrdersAsync(id, page, pageSize)` | `PagedResult<ShopOrderDto>` | The webshop orders credited to a send |
+| `GetAccountAsync()` | `AccountDto` | Limits, spend, quiet hours and trial state |
 | `CancelBatchAsync(id)` | `CancelBatchResponse` | Cancel what has not been sent |
 | `ListMessagesAsync(MessageQuery?)` | `PagedResult<MessageDto>` | Search |
 | `GetUsageAsync(from, to, groupBy, projectId?)` | `UsageReport` | Billable usage |
@@ -690,7 +846,10 @@ Create one `LeifturClient` and reuse it; do not create one per message.
 | `ListContactListsAsync()` | `IReadOnlyList<ContactListDto>` | Your lists and their sizes |
 | `DeleteContactListAsync(id)` | `bool` | Delete a list and its contacts |
 | `AddContactsAsync(listId, contacts)` | `AddContactsResponse` | Add contacts, or replace the data of existing ones |
+| `AddContactsAsync(listId, contacts, AddContactsOptions)` | `AddContactsResponse` | The same, recording consent |
+| `ImportContactsAsync(listId, csv, ImportContactsOptions?)` | `ImportContactsResponse` | Add contacts from a CSV file, or check it first |
 | `ListContactsAsync(listId, page, pageSize)` | `PagedResult<ContactDto>` | The contacts on a list |
+| `ListContactsAsync(listId, unsubscribed, page, pageSize)` | `PagedResult<ContactDto>` | Only those who have, or have not, unsubscribed |
 | `RemoveContactAsync(listId, number)` | `bool` | Take one number off a list |
 | `StartVerificationAsync(to, from)` or `(request)` | `VerificationDto` | Send a verification code |
 | `CheckVerificationAsync(id, code)` | `VerificationCheckResult` | Check the code a person typed |
@@ -704,14 +863,25 @@ Create one `LeifturClient` and reuse it; do not create one per message.
 | `DeleteWebhookAsync(id)` | `bool` | Remove a webhook; `false` if it does not exist |
 | `SendTestWebhookAsync(id)` | `WebhookDeliveryDto` | Send a test event |
 | `ListWebhookDeliveriesAsync(id)` | `IReadOnlyList<WebhookDeliveryDto>` | Recent events and how delivery went |
+| `CreateShopConnectionAsync(request)` | `ShopConnectionDto` | Connect a webshop; returns the secret once |
+| `ListShopConnectionsAsync()`, `GetShopConnectionAsync(id)` | `IReadOnlyList<ShopConnectionDto>`, `ShopConnectionDto?` | Read connections |
+| `UpdateShopConnectionAsync(id, request)` | `ShopConnectionDto` | Change a connection, or switch it off |
+| `DeleteShopConnectionAsync(id)` | `bool` | Disconnect a webshop |
+| `ListShopOrdersAsync(shopId, page, pageSize)` | `PagedResult<ShopOrderDto>` | The orders a shop has reported |
+| `CreateShopAutomationAsync(shopId, request)` | `ShopAutomationDto` | Add a text the shop sets off by itself |
+| `ListShopAutomationsAsync(shopId)` | `IReadOnlyList<ShopAutomationDto>` | A shop's automations |
+| `UpdateShopAutomationAsync(shopId, automationId, request)` | `ShopAutomationDto` | Change an automation |
+| `DeleteShopAutomationAsync(shopId, automationId)` | `bool` | Remove an automation |
 
 Every method also takes a `CancellationToken`.
 
 For receiving webhooks: `LeifturWebhook.TryRead`, `LeifturWebhook.VerifySignature` and `LeifturWebhook.Parse`.
+For posting events from a shop without webhooks: `ShopEventSender.SendAsync`.
 
 Each kind of call needs an API key that is allowed to make it. The permissions are named `messages:send`,
 `messages:read`, `reports:read`, `webhooks:manage`, `suppressions:manage`, `templates:manage`,
-`contacts:manage` and `verifications:use`; a call without the right one fails with `403 Forbidden`.
+`contacts:manage`, `verifications:use` and `account:manage` (the account and webshops); a call without the right
+one fails with `403 Forbidden`.
 
 ## Licence
 

@@ -37,6 +37,12 @@ public interface ILeifturClient
     Task<SendSmsResponse> SendAsync(string from, string to, string body, string? reference = null, DateTimeOffset? scheduledAt = null, CancellationToken cancellationToken = default);
 
     /// <summary>Returns null when the message does not exist.</summary>
+    /// <summary>
+    /// Checks and prices a send without storing or sending anything: how many messages, the price, who would
+    /// be skipped, the first recipient's text, whether it would wait for the morning, and when it would finish.
+    /// </summary>
+    Task<SendPreview> PreviewSendAsync(SendSmsRequest request, CancellationToken cancellationToken = default);
+
     Task<MessageDto?> GetMessageAsync(Guid id, CancellationToken cancellationToken = default);
 
     /// <summary>Returns null when the batch does not exist.</summary>
@@ -46,6 +52,18 @@ public interface ILeifturClient
     Task<CancelBatchResponse> CancelBatchAsync(Guid id, CancellationToken cancellationToken = default);
 
     Task<PagedResult<MessageDto>> ListMessagesAsync(MessageQuery? query = null, CancellationToken cancellationToken = default);
+
+    /// <summary>Your sends, newest first, each with its delivery counts, clicks, unsubscribes, orders and revenue.</summary>
+    Task<PagedResult<BatchDto>> ListBatchesAsync(BatchQuery? query = null, CancellationToken cancellationToken = default);
+
+    /// <summary>How each tracked link in a batch has done.</summary>
+    Task<IReadOnlyList<LinkStats>> ListBatchLinksAsync(Guid id, CancellationToken cancellationToken = default);
+
+    /// <summary>The webshop orders credited to a batch, newest first.</summary>
+    Task<PagedResult<ShopOrderDto>> ListBatchOrdersAsync(Guid id, int page = 1, int pageSize = 100, CancellationToken cancellationToken = default);
+
+    /// <summary>Your account: limits, this month's spend, quiet hours, and the trial's limits if it is one. Needs the account:manage scope.</summary>
+    Task<AccountDto> GetAccountAsync(CancellationToken cancellationToken = default);
 
     Task<UsageReport> GetUsageAsync(DateOnly from, DateOnly to, UsageGroupBy groupBy = UsageGroupBy.Day, Guid? projectId = null, CancellationToken cancellationToken = default);
 
@@ -127,6 +145,20 @@ public interface ILeifturClient
     /// </summary>
     Task<AddContactsResponse> AddContactsAsync(Guid listId, IEnumerable<ContactInput> contacts, CancellationToken cancellationToken = default);
 
+    /// <summary>Adds contacts and records where their consent came from. Someone who unsubscribed stays unsubscribed unless <see cref="AddContactsOptions.Resubscribe"/> is set.</summary>
+    Task<AddContactsResponse> AddContactsAsync(Guid listId, IEnumerable<ContactInput> contacts, AddContactsOptions options, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Adds contacts from a CSV file: one column is the phone number and every other column becomes a
+    /// placeholder value. With <see cref="ImportContactsOptions.DryRun"/> nothing is stored and the answer says
+    /// what the import would do. Up to 100,000 contacts and 20 MB.
+    /// </summary>
+    /// <param name="csv">The file. It is read to the end; the caller keeps ownership of the stream.</param>
+    Task<ImportContactsResponse> ImportContactsAsync(Guid listId, Stream csv, ImportContactsOptions? options = null, CancellationToken cancellationToken = default);
+
+    /// <summary>The contacts on a list who have, or have not, unsubscribed.</summary>
+    Task<PagedResult<ContactDto>> ListContactsAsync(Guid listId, bool unsubscribed, int page = 1, int pageSize = 100, CancellationToken cancellationToken = default);
+
     /// <summary>The contacts on a list, ordered by number.</summary>
     Task<PagedResult<ContactDto>> ListContactsAsync(Guid listId, int page = 1, int pageSize = 100, CancellationToken cancellationToken = default);
 
@@ -150,6 +182,37 @@ public interface ILeifturClient
 
     /// <summary>Returns null when the verification does not exist.</summary>
     Task<VerificationDto?> GetVerificationAsync(Guid id, CancellationToken cancellationToken = default);
+
+    // Webshops. All of these need the account:manage scope.
+
+    /// <summary>
+    /// Connects a webshop. The answer has the address to enter in the shop and, when Leiftur made the signing
+    /// secret, the secret itself. Store it: it is not shown again.
+    /// </summary>
+    Task<ShopConnectionDto> CreateShopConnectionAsync(CreateShopConnectionRequest request, CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<ShopConnectionDto>> ListShopConnectionsAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>Returns null if there is no such connection.</summary>
+    Task<ShopConnectionDto?> GetShopConnectionAsync(Guid id, CancellationToken cancellationToken = default);
+
+    Task<ShopConnectionDto> UpdateShopConnectionAsync(Guid id, UpdateShopConnectionRequest request, CancellationToken cancellationToken = default);
+
+    /// <summary>Disconnects a webshop. Its recorded orders are deleted; contacts it added stay on their list. False if it was not there.</summary>
+    Task<bool> DeleteShopConnectionAsync(Guid id, CancellationToken cancellationToken = default);
+
+    /// <summary>The orders a shop has reported, newest first.</summary>
+    Task<PagedResult<ShopOrderDto>> ListShopOrdersAsync(Guid shopId, int page = 1, int pageSize = 100, CancellationToken cancellationToken = default);
+
+    /// <summary>Adds a text the shop sets off by itself: a welcome, a text per order, a reward after a certain spend.</summary>
+    Task<ShopAutomationDto> CreateShopAutomationAsync(Guid shopId, SaveShopAutomationRequest request, CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<ShopAutomationDto>> ListShopAutomationsAsync(Guid shopId, CancellationToken cancellationToken = default);
+
+    Task<ShopAutomationDto> UpdateShopAutomationAsync(Guid shopId, Guid automationId, SaveShopAutomationRequest request, CancellationToken cancellationToken = default);
+
+    /// <summary>False if it was not there.</summary>
+    Task<bool> DeleteShopAutomationAsync(Guid shopId, Guid automationId, CancellationToken cancellationToken = default);
 }
 
 public sealed record MessageQuery
@@ -216,8 +279,34 @@ public sealed class LeifturClient : ILeifturClient
     public Task<SendSmsResponse> SendAsync(string from, string to, string body, string? reference = null, DateTimeOffset? scheduledAt = null, CancellationToken cancellationToken = default) =>
         SendAsync(new SendSmsRequest { From = from, To = [to], Body = body, Reference = reference, ScheduledAt = scheduledAt }, null, cancellationToken);
 
+    public async Task<SendPreview> PreviewSendAsync(SendSmsRequest request, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        // Nothing is stored or sent, so this is safe to retry.
+        var response = await SendWithRetryAsync(() => Post("v1/messages/preview", request), cancellationToken).ConfigureAwait(false);
+        return await ReadAsync<SendPreview>(response, cancellationToken).ConfigureAwait(false);
+    }
+
     public Task<MessageDto?> GetMessageAsync(Guid id, CancellationToken cancellationToken = default) =>
         GetOrNullAsync<MessageDto>($"v1/messages/{id}", cancellationToken);
+
+    public async Task<PagedResult<BatchDto>> ListBatchesAsync(BatchQuery? query = null, CancellationToken cancellationToken = default)
+    {
+        query ??= new BatchQuery();
+        var parts = new List<string> { $"page={query.Page}", $"pageSize={query.PageSize}" };
+        if (query.ContactListId is { } listId) parts.Add($"contactListId={listId}");
+        if (!string.IsNullOrEmpty(query.Reference)) parts.Add($"reference={Uri.EscapeDataString(query.Reference)}");
+        return await GetAsync<PagedResult<BatchDto>>("v1/batches?" + string.Join('&', parts), cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<LinkStats>> ListBatchLinksAsync(Guid id, CancellationToken cancellationToken = default) =>
+        await GetAsync<List<LinkStats>>($"v1/batches/{id}/links", cancellationToken).ConfigureAwait(false);
+
+    public Task<PagedResult<ShopOrderDto>> ListBatchOrdersAsync(Guid id, int page = 1, int pageSize = 100, CancellationToken cancellationToken = default) =>
+        GetAsync<PagedResult<ShopOrderDto>>($"v1/batches/{id}/orders?page={page}&pageSize={pageSize}", cancellationToken);
+
+    public Task<AccountDto> GetAccountAsync(CancellationToken cancellationToken = default) =>
+        GetAsync<AccountDto>("v1/account", cancellationToken);
 
     public Task<BatchDto?> GetBatchAsync(Guid id, CancellationToken cancellationToken = default) =>
         GetOrNullAsync<BatchDto>($"v1/batches/{id}", cancellationToken);
@@ -381,6 +470,47 @@ public sealed class LeifturClient : ILeifturClient
         return await ReadAsync<AddContactsResponse>(response, cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task<AddContactsResponse> AddContactsAsync(Guid listId, IEnumerable<ContactInput> contacts, AddContactsOptions options, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(contacts);
+        ArgumentNullException.ThrowIfNull(options);
+        var body = new { contacts = contacts.ToList(), consentSource = options.ConsentSource, consentText = options.ConsentText, resubscribe = options.Resubscribe };
+        // Adding the same contacts twice ends in the same list, so this is safe to retry.
+        var response = await SendWithRetryAsync(() => Post($"v1/lists/{listId}/contacts", body), cancellationToken).ConfigureAwait(false);
+        return await ReadAsync<AddContactsResponse>(response, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<ImportContactsResponse> ImportContactsAsync(Guid listId, Stream csv, ImportContactsOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(csv);
+        options ??= new ImportContactsOptions();
+
+        // Read once, so that a retry sends the same bytes and not the rest of a half-read stream.
+        using var buffer = new MemoryStream();
+        await csv.CopyToAsync(buffer, cancellationToken).ConfigureAwait(false);
+        var file = buffer.ToArray();
+
+        var parts = new List<string>();
+        if (options.DryRun) parts.Add("dryRun=true");
+        if (options.Resubscribe) parts.Add("resubscribe=true");
+        if (!string.IsNullOrEmpty(options.NumberColumn)) parts.Add($"numberColumn={Uri.EscapeDataString(options.NumberColumn)}");
+        if (!string.IsNullOrEmpty(options.ConsentSource)) parts.Add($"consentSource={Uri.EscapeDataString(options.ConsentSource)}");
+        if (!string.IsNullOrEmpty(options.ConsentText)) parts.Add($"consentText={Uri.EscapeDataString(options.ConsentText)}");
+        var url = $"v1/lists/{listId}/contacts/import" + (parts.Count == 0 ? "" : "?" + string.Join('&', parts));
+
+        // Importing the same file twice ends in the same list, so this is safe to retry.
+        var response = await SendWithRetryAsync(() =>
+        {
+            var message = new HttpRequestMessage(HttpMethod.Post, url) { Content = new ByteArrayContent(file) };
+            message.Content.Headers.ContentType = new MediaTypeHeaderValue("text/csv");
+            return message;
+        }, cancellationToken).ConfigureAwait(false);
+        return await ReadAsync<ImportContactsResponse>(response, cancellationToken).ConfigureAwait(false);
+    }
+
+    public Task<PagedResult<ContactDto>> ListContactsAsync(Guid listId, bool unsubscribed, int page = 1, int pageSize = 100, CancellationToken cancellationToken = default) =>
+        GetAsync<PagedResult<ContactDto>>($"v1/lists/{listId}/contacts?unsubscribed={(unsubscribed ? "true" : "false")}&page={page}&pageSize={pageSize}", cancellationToken);
+
     public async Task<PagedResult<ContactDto>> ListContactsAsync(Guid listId, int page = 1, int pageSize = 100, CancellationToken cancellationToken = default)
     {
         var response = await SendWithRetryAsync(
@@ -415,6 +545,63 @@ public sealed class LeifturClient : ILeifturClient
 
     public Task<VerificationDto?> GetVerificationAsync(Guid id, CancellationToken cancellationToken = default) =>
         GetOrNullAsync<VerificationDto>($"v1/verifications/{id}", cancellationToken);
+
+    public async Task<ShopConnectionDto> CreateShopConnectionAsync(CreateShopConnectionRequest request, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        // Not retried: a repeat would connect the shop twice, and the first answer may hold the only copy of the secret.
+        var response = await SendWithRetryAsync(() => Post("v1/integrations/shops", request), cancellationToken, maxRetries: 0).ConfigureAwait(false);
+        return await ReadAsync<ShopConnectionDto>(response, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<ShopConnectionDto>> ListShopConnectionsAsync(CancellationToken cancellationToken = default) =>
+        await GetAsync<List<ShopConnectionDto>>("v1/integrations/shops", cancellationToken).ConfigureAwait(false);
+
+    public Task<ShopConnectionDto?> GetShopConnectionAsync(Guid id, CancellationToken cancellationToken = default) =>
+        GetOrNullAsync<ShopConnectionDto>($"v1/integrations/shops/{id}", cancellationToken);
+
+    public async Task<ShopConnectionDto> UpdateShopConnectionAsync(Guid id, UpdateShopConnectionRequest request, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        // Setting the same values twice ends in the same state, so this is safe to retry.
+        var response = await SendWithRetryAsync(
+            () => new HttpRequestMessage(HttpMethod.Patch, $"v1/integrations/shops/{id}") { Content = JsonContent.Create(request, options: Json) }, cancellationToken).ConfigureAwait(false);
+        return await ReadAsync<ShopConnectionDto>(response, cancellationToken).ConfigureAwait(false);
+    }
+
+    public Task<bool> DeleteShopConnectionAsync(Guid id, CancellationToken cancellationToken = default) =>
+        DeleteAsync($"v1/integrations/shops/{id}", cancellationToken);
+
+    public Task<PagedResult<ShopOrderDto>> ListShopOrdersAsync(Guid shopId, int page = 1, int pageSize = 100, CancellationToken cancellationToken = default) =>
+        GetAsync<PagedResult<ShopOrderDto>>($"v1/integrations/shops/{shopId}/orders?page={page}&pageSize={pageSize}", cancellationToken);
+
+    public async Task<ShopAutomationDto> CreateShopAutomationAsync(Guid shopId, SaveShopAutomationRequest request, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        // Not retried: a repeat would add the automation twice, and both would send.
+        var response = await SendWithRetryAsync(() => Post($"v1/integrations/shops/{shopId}/automations", request), cancellationToken, maxRetries: 0).ConfigureAwait(false);
+        return await ReadAsync<ShopAutomationDto>(response, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<ShopAutomationDto>> ListShopAutomationsAsync(Guid shopId, CancellationToken cancellationToken = default) =>
+        await GetAsync<List<ShopAutomationDto>>($"v1/integrations/shops/{shopId}/automations", cancellationToken).ConfigureAwait(false);
+
+    public async Task<ShopAutomationDto> UpdateShopAutomationAsync(Guid shopId, Guid automationId, SaveShopAutomationRequest request, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var response = await SendWithRetryAsync(
+            () => new HttpRequestMessage(HttpMethod.Put, $"v1/integrations/shops/{shopId}/automations/{automationId}") { Content = JsonContent.Create(request, options: Json) }, cancellationToken).ConfigureAwait(false);
+        return await ReadAsync<ShopAutomationDto>(response, cancellationToken).ConfigureAwait(false);
+    }
+
+    public Task<bool> DeleteShopAutomationAsync(Guid shopId, Guid automationId, CancellationToken cancellationToken = default) =>
+        DeleteAsync($"v1/integrations/shops/{shopId}/automations/{automationId}", cancellationToken);
+
+    private async Task<T> GetAsync<T>(string url, CancellationToken ct)
+    {
+        var response = await SendWithRetryAsync(() => new HttpRequestMessage(HttpMethod.Get, url), ct).ConfigureAwait(false);
+        return await ReadAsync<T>(response, ct).ConfigureAwait(false);
+    }
 
     private static HttpRequestMessage Post<T>(string url, T body) =>
         new(HttpMethod.Post, url) { Content = JsonContent.Create(body, options: Json) };
