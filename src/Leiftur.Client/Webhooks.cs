@@ -14,6 +14,28 @@ public static class WebhookEventTypes
     public const string MessageFailed = "message.failed";
     /// <summary>Sent when you ask for a test event. Carries no message.</summary>
     public const string Test = "webhook.test";
+    /// <summary>The recipient opened a tracked link, for the first time for that link. The event has <see cref="WebhookEvent.Url"/>. Not sent unless asked for.</summary>
+    public const string MessageClicked = "message.clicked";
+    /// <summary>A person used an unsubscribe link, or a webshop said they withdrew. The event has <see cref="WebhookEvent.Number"/> and <see cref="WebhookEvent.ListId"/>. Not sent unless asked for.</summary>
+    public const string ContactUnsubscribed = "contact.unsubscribed";
+    /// <summary>A person joined a list through a sign-up form or a webshop. The event has <see cref="WebhookEvent.Number"/> and <see cref="WebhookEvent.ListId"/>. Not sent unless asked for.</summary>
+    public const string ContactSubscribed = "contact.subscribed";
+    /// <summary>
+    /// Every message of a send has left the queue. Sent once per send, with <see cref="WebhookEvent.Batch"/>.
+    /// It does not mean delivered: receipts may still be on their way. Not sent unless asked for.
+    /// </summary>
+    public const string BatchCompleted = "batch.completed";
+    /// <summary>
+    /// A webshop's event was refused, for a wrong signature or an unreadable body. Sent when the trouble
+    /// starts, not for every refusal. The event has <see cref="WebhookEvent.Shop"/> and <see cref="WebhookEvent.Error"/>.
+    /// </summary>
+    public const string ShopFailing = "shop.failing";
+    /// <summary>
+    /// A text a webshop automation should have sent could not be sent. Sent when it starts failing, not for
+    /// every buyer. The event has <see cref="WebhookEvent.Shop"/>, <see cref="WebhookEvent.Automation"/>,
+    /// <see cref="WebhookEvent.Number"/> and <see cref="WebhookEvent.Error"/>.
+    /// </summary>
+    public const string AutomationFailed = "automation.failed";
 }
 
 public sealed record WebhookDto(Guid Id, string Url, IReadOnlyList<string> Events, bool IsActive, DateTimeOffset CreatedAt);
@@ -45,9 +67,39 @@ public sealed record WebhookEvent
     /// <summary>One of <see cref="WebhookEventTypes"/>.</summary>
     public required string Type { get; init; }
     public required DateTimeOffset CreatedAt { get; init; }
-    /// <summary>The message as it was when the event happened. Null for webhook.test.</summary>
+    /// <summary>The message as it was when the event happened. Null for events that are not about one message.</summary>
     public MessageDto? Message { get; init; }
+    /// <summary>For message.clicked: the address the link leads to.</summary>
+    public string? Url { get; init; }
+    /// <summary>For contact events and automation.failed: the person's number, digits only in international format.</summary>
+    public string? Number { get; init; }
+    /// <summary>For contact events: the list, or null when an unsubscribe put the number on the suppression list instead.</summary>
+    public Guid? ListId { get; init; }
+    /// <summary>For batch.completed: the send and how it went.</summary>
+    public WebhookBatch? Batch { get; init; }
+    /// <summary>For shop.failing and automation.failed: the webshop connection.</summary>
+    public WebhookShop? Shop { get; init; }
+    /// <summary>For automation.failed: the automation.</summary>
+    public WebhookAutomation? Automation { get; init; }
+    /// <summary>For shop.failing and automation.failed: what went wrong, in words a person can act on.</summary>
+    public string? Error { get; init; }
 }
+
+/// <summary>A send whose messages have all left the queue.</summary>
+/// <param name="Counts">Messages per status. Sent means handed to the carrier with no delivery receipt yet; those can still become Delivered or Failed.</param>
+/// <param name="CompletedAt">When the last message left the queue.</param>
+public sealed record WebhookBatch(
+    Guid Id,
+    string? Reference,
+    Guid? ContactListId,
+    int TotalMessages,
+    IReadOnlyDictionary<MessageStatus, int> Counts,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset CompletedAt);
+
+public sealed record WebhookShop(Guid Id, string Name, ShopPlatform Platform);
+
+public sealed record WebhookAutomation(Guid Id, string Name, ShopTrigger Trigger);
 
 /// <summary>
 /// For the code that receives Leiftur's webhooks: checks that a request really came from Leiftur and reads it.

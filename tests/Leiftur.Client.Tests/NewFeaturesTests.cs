@@ -336,3 +336,82 @@ public class NewFeaturesTests
         Assert.NotNull(provider.GetRequiredService<ShopEventSender>());
     }
 }
+
+public class NewWebhookEventsTests
+{
+    [Fact]
+    public void A_finished_send_is_read_with_its_counts()
+    {
+        var payload = LeifturWebhook.Parse("""
+            { "events": [ { "id": "019a9d52-1c3e-7d11-9f20-4a5b6c7d8e9f", "type": "batch.completed", "createdAt": "2026-12-01T14:21:07+00:00",
+              "message": null, "url": null, "number": null, "listId": null, "shop": null, "automation": null, "error": null,
+              "batch": { "id": "019a9d2e-6f3b-7c41-9a55-0d1f6c2b8e10", "reference": "sale-november", "contactListId": "019a9e11-0000-7000-8000-000000000001",
+                         "totalMessages": 1200, "counts": { "Sent": 1188, "Failed": 12 },
+                         "createdAt": "2026-12-01T14:00:00+00:00", "completedAt": "2026-12-01T14:21:03+00:00" } } ] }
+            """);
+
+        var e = Assert.Single(payload.Events);
+        Assert.Equal(WebhookEventTypes.BatchCompleted, e.Type);
+        Assert.Null(e.Message);
+        var batch = e.Batch!;
+        Assert.Equal(("sale-november", 1200, 1188, 12), (batch.Reference, batch.TotalMessages, batch.Counts[MessageStatus.Sent], batch.Counts[MessageStatus.Failed]));
+        Assert.Equal(new DateTimeOffset(2026, 12, 1, 14, 21, 3, TimeSpan.Zero), batch.CompletedAt);
+        Assert.Equal(Guid.Parse("019a9e11-0000-7000-8000-000000000001"), batch.ContactListId);
+    }
+
+    [Fact]
+    public void A_failing_shop_and_a_failed_automation_are_read_with_what_went_wrong()
+    {
+        var payload = LeifturWebhook.Parse("""
+            { "events": [
+              { "id": "019a9d52-0000-7000-8000-000000000001", "type": "shop.failing", "createdAt": "2026-12-01T14:00:00+00:00",
+                "shop": { "id": "019b2c40-0000-7000-8000-000000000002", "name": "acme.is", "platform": "WooCommerce" },
+                "error": "An event was turned away because its signature did not match the signing secret." },
+              { "id": "019a9d52-0000-7000-8000-000000000002", "type": "automation.failed", "createdAt": "2026-12-01T14:05:00+00:00",
+                "shop": { "id": "019b2c40-0000-7000-8000-000000000002", "name": "acme.is", "platform": "Custom" },
+                "automation": { "id": "019b2c41-0000-7000-8000-000000000003", "name": "Welcome", "trigger": "Subscribed" },
+                "number": "3547801512", "error": "No value for {{nickname}} for +3547801512." } ] }
+            """);
+
+        var shop = payload.Events[0];
+        Assert.Equal(WebhookEventTypes.ShopFailing, shop.Type);
+        Assert.Equal(new WebhookShop(Guid.Parse("019b2c40-0000-7000-8000-000000000002"), "acme.is", ShopPlatform.WooCommerce), shop.Shop);
+        Assert.Contains("signature", shop.Error);
+        Assert.Null(shop.Automation);
+
+        var automation = payload.Events[1];
+        Assert.Equal(WebhookEventTypes.AutomationFailed, automation.Type);
+        Assert.Equal(new WebhookAutomation(Guid.Parse("019b2c41-0000-7000-8000-000000000003"), "Welcome", ShopTrigger.Subscribed), automation.Automation);
+        Assert.Equal((ShopPlatform.Custom, "3547801512"), (automation.Shop!.Platform, automation.Number));
+        Assert.Contains("{{nickname}}", automation.Error);
+    }
+
+    [Fact]
+    public void Clicks_and_contact_events_are_read_with_their_address_number_and_list()
+    {
+        var payload = LeifturWebhook.Parse("""
+            { "events": [
+              { "id": "019a9d52-0000-7000-8000-000000000003", "type": "message.clicked", "createdAt": "2026-12-01T14:00:00+00:00", "url": "https://acme.is/sale" },
+              { "id": "019a9d52-0000-7000-8000-000000000004", "type": "contact.unsubscribed", "createdAt": "2026-12-01T14:01:00+00:00", "number": "3547801512", "listId": null },
+              { "id": "019a9d52-0000-7000-8000-000000000005", "type": "contact.subscribed", "createdAt": "2026-12-01T14:02:00+00:00", "number": "3547801513",
+                "listId": "019a9e11-0000-7000-8000-000000000001" } ] }
+            """);
+
+        Assert.Equal((WebhookEventTypes.MessageClicked, "https://acme.is/sale"), (payload.Events[0].Type, payload.Events[0].Url));
+        // No list means the unsubscribe put the number on the suppression list instead.
+        Assert.Equal((WebhookEventTypes.ContactUnsubscribed, "3547801512", null), (payload.Events[1].Type, payload.Events[1].Number, payload.Events[1].ListId));
+        Assert.Equal((WebhookEventTypes.ContactSubscribed, Guid.Parse("019a9e11-0000-7000-8000-000000000001")), (payload.Events[2].Type, payload.Events[2].ListId!.Value));
+    }
+
+    [Fact]
+    public void An_event_of_a_kind_this_version_does_not_know_is_still_read()
+    {
+        var payload = LeifturWebhook.Parse("""
+            { "events": [ { "id": "019a9d52-0000-7000-8000-000000000006", "type": "something.new", "createdAt": "2026-12-01T14:00:00+00:00", "somethingElse": { "a": 1 } } ] }
+            """);
+
+        var e = Assert.Single(payload.Events);
+        Assert.Equal("something.new", e.Type);
+        Assert.Null(e.Batch);
+    }
+}
